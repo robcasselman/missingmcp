@@ -72,7 +72,7 @@ def test_bearer_for_other_adapter_is_rejected(tmp_path, fake_worker):
         'resource_metadata="https://x/.well-known/oauth-protected-resource/garmin/mcp"')
 
 
-def test_worker_start_failure_maps_to_reauth_401(tmp_path, fake_worker):
+def test_worker_crash_maps_to_retryable_503(tmp_path, fake_worker):
     conn = store.init_db(":memory:")
     cfg = _cfg(tmp_path, fake_worker)
     token = "tok-fail"
@@ -85,22 +85,19 @@ def test_worker_start_failure_maps_to_reauth_401(tmp_path, fake_worker):
     c = _app(conn, mgr, cfg)
     r = c.post("/mcp", json={"jsonrpc": "2.0", "method": "initialize"},
                headers={"Authorization": f"Bearer {token}"})
-    # Dead upstream credentials must be a 401 with the RFC 9728 challenge, NOT a
-    # 502 — a 502 is a dead end the MCP client retries forever; a 401 makes Claude
-    # re-run authorization so the user self-heals with a fresh sign-in.
-    assert r.status_code == 401
-    assert r.json() == {                       # stable error shape, byte-for-byte
-        "error": "invalid_token",
-        # The one string an affected user reliably sees — it carries the full
-        # recovery instruction, not just "reconnect" (reliability ticket 03).
-        "message": "Your Garmin session expired. Please sign in to Garmin again "
-                   "to reconnect — your MCP client will prompt you (in Claude: "
-                   "Settings → Connectors → Garmin). Help: https://x/garmin",
+    # The spawn itself blew up, which says nothing about the account's Garmin
+    # credentials. Answering 401 here makes the client discard a working session
+    # and re-run authorization over a server-side fault (2026-12-02). It gets the
+    # same 5xx treatment as any other upstream fault, plus Retry-After.
+    assert r.status_code == 503
+    assert r.headers["retry-after"] == "10"
+    assert "www-authenticate" not in r.headers    # must NOT look like an auth failure
+    assert r.json() == {                          # stable error shape, byte-for-byte
+        "error": "worker_unavailable",
+        "message": "The Garmin connector could not start just now. This is a "
+                   "problem on the server, not with your Garmin account — your "
+                   "sign-in is still good. Please try again in a moment.",
     }
-    wa = r.headers["www-authenticate"]
-    assert wa.startswith("Bearer ")
-    assert 'error="invalid_token"' in wa
-    assert 'resource_metadata="https://x/.well-known/oauth-protected-resource/garmin/mcp"' in wa
 
 
 def test_stale_credentials_worker_exit_maps_to_reauth_401(tmp_path, fake_worker):

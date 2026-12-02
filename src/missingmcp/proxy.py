@@ -10,6 +10,10 @@ from .log import log, log_error, log_exc
 
 # Upstream forward timeout for both strategies (parity with the TS proxy's 30s).
 FORWARD_TIMEOUT_S = 30.0
+# Retry-After on a 503 from a worker that couldn't be brought up. Long enough
+# that a crash-looping worker isn't hammered, short enough that the user's next
+# tool call lands after a transient fault has cleared.
+WORKER_RETRY_AFTER_S = 10
 
 
 def _mcp_tool(body) -> "str | None":
@@ -123,13 +127,42 @@ async def authenticate(request, adapter_name, conn, rate,
     return found[1]
 
 
+def _worker_unavailable(adapter) -> JSONResponse:
+    """The worker could not be brought up and the account's credentials are not
+    the reason: it crashed, never answered /healthz, or no port was free. That is
+    a server fault, so it gets 5xx like every other upstream fault here (502 on a
+    forward error, 504 on a timeout) and a Retry-After, NOT the 401 re-auth
+    challenge.
+
+    The 401 is specifically for credentials that are dead until the user signs in
+    again (`WorkerCredentialsRejected`, the local `SessionExpired`, a remote 401).
+    Answering it for a crash tells the client its token is bad, and the client
+    believes it: it discards a perfectly good session and re-runs authorization,
+    which on garmin means a password login the user may not be able to complete
+    (2026-12-02 — a 1.4s port collision cost a working connection that way).
+    Sending every worker failure through one helper was the 2026-07-18 fix for
+    the opposite bug: stale tokens returned 502, which clients retried forever
+    because retrying could never help. Both halves are now routed on which it is."""
+    x = adapter.display_name
+    return JSONResponse(
+        {"error": "worker_unavailable",
+         "message": f"The {x} connector could not start just now. This is a "
+                    f"problem on the server, not with your {x} account — your "
+                    f"sign-in is still good. Please try again in a moment."},
+        status_code=503,
+        headers={"Retry-After": str(WORKER_RETRY_AFTER_S)},
+    )
+
+
 def _reauth_required(config, adapter) -> JSONResponse:
-    """Stored upstream credentials are stale or gone — worker start failed (worker
-    strategy), the local server raised SessionExpired, the remote upstream rejected
-    the injected credentials, or the account blob is missing. Answer 401 with the
-    RFC 9728 resource-metadata challenge so the MCP client re-runs authorization and
-    the user self-heals with a fresh sign-in. A 502 here is a dead end: MCP clients
-    don't recover from it and retry forever (oauth-client-lifecycle follow-up #2)."""
+    """Stored upstream credentials are stale or gone — the worker rejected them
+    and exited cleanly (worker strategy), the local server raised SessionExpired,
+    the remote upstream rejected the injected credentials, or the account blob is
+    missing. Answer 401 with the RFC 9728 resource-metadata challenge so the MCP
+    client re-runs authorization and the user self-heals with a fresh sign-in. A
+    502 here is a dead end: MCP clients don't recover from it and retry forever
+    (oauth-client-lifecycle follow-up #2). A worker that failed for any OTHER
+    reason is not this — see `_worker_unavailable`."""
     resource_meta = resource_metadata_url(config, adapter.name)
     challenge = (f'Bearer error="invalid_token", '
                  f'error_description="stored {adapter.display_name} session expired", '
@@ -218,8 +251,11 @@ async def handle_mcp(request, method, adapter, conn, manager, config, secret, ra
                 error=str(e))
             return _reauth_required(config, adapter)
         except WorkerStartError as e:
+            # A crash, an unhealthy start, or no free port: the account's
+            # credentials are fine, the server isn't. 503 + Retry-After, so the
+            # client comes back instead of throwing its session away.
             log_exc("worker-start-failed", e, error=str(e), account=key)
-            return _reauth_required(config, adapter)
+            return _worker_unavailable(adapter)
         url = f"http://127.0.0.1:{port}/mcp"
         extra_headers = {}
 

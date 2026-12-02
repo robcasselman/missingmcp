@@ -64,3 +64,10 @@ survives). Full suite 256 passed.
 - 2026-07-30: the remaining open item (§1, last_seen orphan sweep) is now
   tracked as ticket 04 on the **reliability map**
   (`.scratch/reliability/map.md`) — claim it there, not here.
+- 2026-12-02: §2's resolution was too broad. It sent *every* worker start
+  failure to the 401, crashes included, so a transient fault told the client its
+  token was bad and cost it a working session (a port collision did exactly that
+  in production this morning). Now split: `WorkerCredentialsRejected` (clean rc=0
+  exit) keeps the 401; any other `WorkerStartError` gets 503 + `Retry-After` from
+  the new `proxy._worker_unavailable`. The §2 reasoning still holds for the case
+  it was written about — see `docs/adr/0003-worker-fault-vs-stale-credentials.md`.
