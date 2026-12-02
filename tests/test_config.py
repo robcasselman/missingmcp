@@ -22,12 +22,15 @@ def test_orphan_client_ttl_default_is_thirty_days():
     assert c.orphan_client_ttl == 30 * 86400
 
 
-def test_login_timeout_default_is_30s():
+def test_login_timeout_default_is_90s():
     # Wall-clock cap on a synchronous adapter sign-in (garminconnect), so a
     # rate-limited Garmin login can't block the request (and the event loop) for
-    # minutes. Hardcoded, not env-configurable.
+    # minutes. Must stay above garminconnect's own retry ladder (12-18s of sleeps
+    # between strategies, ~75s observed for a fully throttled attempt) or it cuts
+    # off sign-ins that would have succeeded.
     c = load_config(BASE)
-    assert c.login_timeout == 30
+    assert c.login_timeout == 90
+    assert load_config({**BASE, "LOGIN_TIMEOUT": "45"}).login_timeout == 45
 
 def test_strips_trailing_slash_from_public_url():
     c = load_config({**BASE, "PUBLIC_URL": "https://gw.example.com/"})

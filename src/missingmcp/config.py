@@ -79,11 +79,15 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
         # strands the user on "unknown client_id" until they remove + re-add
         # the connector. The sweep only bounds scanner-registration growth.
         orphan_client_ttl=30 * 86400,
-        # Hardcoded wall-clock cap on a blocking adapter sign-in (garminconnect does
-        # synchronous network I/O). Long enough for a normal login + one transient
-        # retry, short enough that a rate-limited Garmin can't hang the request for
-        # minutes (observed: a 125s authorize POST before the client gave up).
-        login_timeout=30,
+        # Wall-clock cap on a blocking adapter sign-in (garminconnect does
+        # synchronous network I/O), short enough that a rate-limited Garmin can't
+        # hang the request for minutes (observed: a 125s authorize POST before the
+        # client gave up). It was 30s, which turned out to be *under* the floor:
+        # garminconnect sleeps 12-18s between login strategies while it's being
+        # throttled, so a throttled sign-in took ~75s end to end and 30s cut off
+        # every attempt that might still have succeeded (2026-12-02). 90s clears
+        # that ladder and stays well short of the pathological case.
+        login_timeout=int(env.get("LOGIN_TIMEOUT", "90")),
         operator_name=env.get("OPERATOR_NAME", "the operator"),
         operator_email=env.get("OPERATOR_EMAIL", ""),
         operator_url=env.get("OPERATOR_URL", "").strip(),
