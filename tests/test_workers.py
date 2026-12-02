@@ -278,6 +278,73 @@ def test_alloc_port_excludes_reserved(tmp_path):
         mgr._alloc_port()                          # 9000 reserved + 9001 used -> none free
 
 
+class LingeringProc:
+    """SIGTERM-ed but still running, like a real worker between the signal and
+    the moment uvicorn gives up its listening socket."""
+
+    def __init__(self): self.signalled = False
+    def poll(self): return None
+    def terminate(self): self.signalled = True
+
+
+async def test_replacement_avoids_the_port_of_a_draining_worker(tmp_path):
+    # Regression, 2026-12-02 outage: a wedged worker was replaced, the old
+    # process kept port 9000 for ~1.4s, and the replacement was handed the same
+    # port, failed to bind ([Errno 98]) and exited rc=3. The proxy reported that
+    # crash as a 401, so the MCP client threw away a perfectly good session.
+    spawned = []
+    stale = LingeringProc()
+    cfg = _config(tmp_path, worker_port_start=59990, worker_port_end=59991,
+                  worker_startup_timeout=1)
+
+    mgr = workers.WorkerManager(cfg, GarminWorkerForward(cfg),
+                                spawn=lambda k, port, d: spawned.append(port) or LingeringProc())
+    mgr._workers["me@x.cz"] = workers.WorkerHandle("me@x.cz", 59990, stale, 1.0, inflight=0)
+    with pytest.raises(workers.WorkerStartError):   # nothing listens on the new port either
+        await mgr.ensure_worker("me@x.cz", "{}")
+    assert stale.signalled is True
+    assert spawned == [59991]                       # NOT 59990, which stale still holds
+
+
+def test_draining_port_returns_once_the_worker_exits(tmp_path):
+    cfg = _config(tmp_path, worker_port_start=9000, worker_port_end=9000)
+    mgr = workers.WorkerManager(cfg, GarminWorkerForward(cfg), spawn=lambda *a: None)
+
+    class P:
+        def __init__(self): self.alive = True
+        def poll(self): return None if self.alive else 0
+        def terminate(self): pass                   # ignores it, exits in its own time
+
+    proc = P()
+    mgr._terminate(workers.WorkerHandle("a@x.cz", 9000, proc, 1.0))
+    with pytest.raises(workers.WorkerStartError):
+        mgr._alloc_port()                           # the only port is still held
+    proc.alive = False
+    assert mgr._alloc_port() == 9000                # exited -> port comes back
+
+
+def test_draining_worker_that_ignores_sigterm_is_killed(tmp_path):
+    # A worker that never honours SIGTERM must not strand its port for good.
+    now = [0.0]
+    cfg = _config(tmp_path, worker_port_start=9000, worker_port_end=9000)
+
+    class Stubborn:
+        def __init__(self): self.killed = False
+        def poll(self): return -9 if self.killed else None
+        def terminate(self): pass
+        def kill(self): self.killed = True
+
+    proc = Stubborn()
+    mgr = workers.WorkerManager(cfg, GarminWorkerForward(cfg), spawn=lambda *a: None,
+                                clock=lambda: now[0])
+    mgr._terminate(workers.WorkerHandle("a@x.cz", 9000, proc, 0.0))
+    now[0] = workers._DRAIN_GRACE_S + 1
+    with pytest.raises(workers.WorkerStartError):
+        mgr._alloc_port()                           # killed on this pass, not yet reaped
+    assert proc.killed is True
+    assert mgr._alloc_port() == 9000                # next pass sees it gone
+
+
 async def test_materialize_tokens_sets_secure_perms(tmp_path):
     cfg = _config(tmp_path)
     mgr = workers.WorkerManager(cfg, GarminWorkerForward(cfg), spawn=lambda *a: None)

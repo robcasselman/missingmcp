@@ -17,6 +17,10 @@ _SAFE = re.compile(r"[^A-Za-z0-9_.@-]")
 # just stay info-level and remain searchable.
 _WORKER_ERROR = re.compile(r"\b(ERROR|CRITICAL|Traceback|Exception)\b")
 
+# How long a SIGTERM-ed worker may keep its port before it gets SIGKILL. Only a
+# worker that ignores SIGTERM ever reaches this; the real one exits in ~1.5s.
+_DRAIN_GRACE_S = 10.0
+
 
 def _pump_worker_output(stream, account: str) -> None:
     """Forward a worker's merged stdout/stderr line-by-line into the structured
@@ -76,6 +80,10 @@ class WorkerManager:
         self._workers: dict[str, WorkerHandle] = {}
         self._locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._reserved: set[int] = set()   # ports being spawned but not yet registered
+        # port -> (process, terminated_at) for workers that have been asked to
+        # stop but may still hold their listening socket. Kept out of
+        # _alloc_port until the process is really gone.
+        self._draining: dict[int, tuple] = {}
         # Last blob known to be in the store, per account — the baseline a
         # worker-rewritten token file is compared against. Process-local: after
         # a restart the first materialize re-seeds it from the store's blob.
@@ -332,11 +340,26 @@ class WorkerManager:
         return content
 
     def _alloc_port(self) -> int:
-        used = {h.port for h in self._workers.values()} | self._reserved
+        self._prune_draining()
+        used = ({h.port for h in self._workers.values()} | self._reserved
+                | set(self._draining))
         for p in range(self._cfg.worker_port_start, self._cfg.worker_port_end + 1):
             if p not in used:
                 return p
         raise WorkerStartError("no free worker port")
+
+    def _prune_draining(self) -> None:
+        """Release the ports of workers that have finished shutting down, and
+        stop waiting on any that ignored SIGTERM."""
+        for port, (proc, since) in list(self._draining.items()):
+            try:
+                if proc.poll() is not None:
+                    del self._draining[port]
+                elif self._clock() - since > _DRAIN_GRACE_S:
+                    log("worker-drain-kill", port=port)
+                    proc.kill()          # port comes back on the next pass
+            except Exception:  # noqa: BLE001 - can't track it, don't hold its port forever
+                self._draining.pop(port, None)
 
     def _default_spawn(self, key: str, port: int, workdir: str):
         env = dict(os.environ)
@@ -352,6 +375,17 @@ class WorkerManager:
         try:
             if h.process.poll() is None:
                 h.process.terminate()
+        except Exception:  # noqa: BLE001
+            pass
+        # SIGTERM only *asks* the worker to stop: uvicorn keeps the listening
+        # socket until the process actually exits (~1.5s observed). The caller
+        # pops the handle out of _workers immediately, so without this the
+        # replacement spawned in the same tick draws the very same port from
+        # _alloc_port, dies with EADDRINUSE (rc=3), and the proxy turns that
+        # crash into a 401 that costs the client its session (2026-12-02).
+        try:
+            if h.process.poll() is None:
+                self._draining[h.port] = (h.process, self._clock())
         except Exception:  # noqa: BLE001
             pass
 
